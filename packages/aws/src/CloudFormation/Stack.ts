@@ -1,23 +1,36 @@
 import * as cloudformation from "@distilled.cloud/aws/cloudformation";
-import { toWireMinutes } from "alchemy/Util/Duration";
+import type { RegionName } from "@distilled.cloud/aws/Region";
+import { toMillis, toWireMinutes } from "alchemy/Util/Duration";
 import * as Data from "effect/Data";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 
+/** How often a stack's status is read while it settles. */
+const POLL_MILLIS = 5_000;
+
+/** How long a stack is given to settle when `timeout` is not set. */
+const DEFAULT_SETTLE_MILLIS = 10 * 60 * 1000;
+
 /**
- * Bounded wait for a stack to leave an in-progress status. Explicitly-typed
- * pipeable helper — an inline `Effect.retry` in a provider lifecycle op leaks
- * `Retry.Return`'s conditional into declaration emit and widens the provider
- * layer to `unknown` R for every `AWS.providers()` consumer.
+ * Bounded wait for a stack to leave an in-progress status: the stack's own
+ * `timeout`, or ten minutes without one. Explicitly-typed pipeable helper —
+ * an inline `Effect.retry` in a provider lifecycle op leaks `Retry.Return`'s
+ * conditional into declaration emit and widens the provider layer to
+ * `unknown` R for every `AWS.providers()` consumer.
  */
-const retryUntilStackSettled = <A, E extends { readonly _tag: string }, R>(
-  self: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  Effect.retry(self, {
-    while: (e) => e._tag === "StackNotSettled",
-    schedule: Schedule.max([Schedule.fixed("5 seconds"), Schedule.recurs(120)]),
-  });
+const retryUntilStackSettled =
+  (timeout: Duration.Input | undefined) =>
+  <A, E extends { readonly _tag: string }, R>(
+    self: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.retry(self, {
+      while: (e) => e._tag === "StackNotSettled",
+      schedule: Schedule.max([
+        Schedule.fixed("5 seconds"),
+        Schedule.recurs(Math.ceil((toMillis(timeout) ?? DEFAULT_SETTLE_MILLIS) / POLL_MILLIS)),
+      ]),
+    });
 import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
@@ -43,6 +56,13 @@ export interface StackProps {
    * stack.
    */
   stackName?: string;
+  /**
+   * AWS region the stack stands in. Defaults to the ambient region. Set it
+   * to deploy one template to several regions from one Alchemy stack.
+   * Changing the region replaces the stack.
+   * @default the ambient region
+   */
+  region?: string;
   /**
    * The CloudFormation template as an inline JSON or YAML string. Mutually
    * exclusive with `templateURL`. Maximum 51,200 bytes — use `templateURL`
@@ -87,9 +107,21 @@ export interface StackProps {
   /**
    * Amount of time that can pass before the stack status becomes
    * `CREATE_FAILED` (e.g. `"30 minutes"` or `Duration.minutes(30)`; a bare
-   * number is milliseconds). Converted to whole minutes on the wire.
+   * number is milliseconds). Converted to whole minutes on the wire. It is
+   * also how long a create, an update or a delete is waited on before the
+   * deploy fails with the stack still in progress.
+   * @default 10 minutes of waiting, and no limit on the stack's creation
    */
   timeout?: Duration.Input;
+  /**
+   * The stack policy, as a JSON string: which updates CloudFormation allows
+   * on which of the stack's resources. It is set at creation, and before
+   * every update, so the update is held to it. Once a stack has a policy,
+   * CloudFormation denies every update the policy does not allow, and the
+   * policy can be changed but never removed; leaving this out leaves the
+   * stack's policy as it is.
+   */
+  stackPolicyBody?: string;
   /**
    * User-defined tags propagated to every resource in the stack.
    */
@@ -242,6 +274,14 @@ const toTagRecord = (tags: cloudformation.Tag[] | undefined): Record<string, str
       .map((tag) => [tag.Key, tag.Value]),
   );
 
+/** The region in a stack id (`arn:aws:cloudformation:{region}:{account}:stack/...`). */
+const regionOfStackId = (stackId: string | undefined): string | undefined =>
+  stackId?.startsWith("arn:") ? stackId.split(":")[3] || undefined : undefined;
+
+/** The `region` member every CloudFormation call takes; absent, the ambient region. */
+const inRegion = (region: string | undefined) =>
+  region === undefined ? {} : { region: region as RegionName };
+
 const toOutputs = (outputs: cloudformation.Output[] | undefined): Record<string, string> =>
   Object.fromEntries(
     (outputs ?? []).flatMap((o) =>
@@ -264,20 +304,28 @@ export const StackProvider = () =>
        * Describe a stack by name or id. A missing stack (typed
        * `StackNotFound`) or a fully-deleted stack reads as absent.
        */
-      const describe = Effect.fn(function* (nameOrId: string) {
-        const response = yield* cloudformation.describeStacks({ StackName: nameOrId }).pipe(
-          Effect.map((r) => r.Stacks ?? []),
-          Effect.catchTag("StackNotFound", () => Effect.succeed([])),
-        );
+      const describe = Effect.fn(function* (nameOrId: string, region: string | undefined) {
+        const response = yield* cloudformation
+          .describeStacks({ StackName: nameOrId, ...inRegion(region) })
+          .pipe(
+            Effect.map((r) => r.Stacks ?? []),
+            Effect.catchTag("StackNotFound", () => Effect.succeed([])),
+          );
         const stack = response[0];
         return stack === undefined || stack.StackStatus === "DELETE_COMPLETE" ? undefined : stack;
       });
 
       // Create/update run asynchronously; CloudFormation reports *_IN_PROGRESS
-      // while converging. A small stack settles in ~1-2 minutes; budget
-      // ~10 min (120 * 5s).
-      const waitForSettled = Effect.fn(function* (stackId: string, stackName: string) {
-        const stack = yield* describe(stackId).pipe(
+      // while converging. A small stack settles in ~1-2 minutes; one that
+      // waits on a certificate or a distribution takes far longer, so the
+      // budget is the stack's own `timeout`.
+      const waitForSettled = Effect.fn(function* (
+        stackId: string,
+        stackName: string,
+        region: string | undefined,
+        timeout: Duration.Input | undefined,
+      ) {
+        const stack = yield* describe(stackId, region).pipe(
           Effect.flatMap((s) =>
             s !== undefined && isInProgress(s.StackStatus)
               ? Effect.fail(
@@ -288,7 +336,7 @@ export const StackProvider = () =>
                 )
               : Effect.succeed(s),
           ),
-          retryUntilStackSettled,
+          retryUntilStackSettled(timeout),
         );
         if (stack !== undefined && isFailure(stack.StackStatus)) {
           return yield* new StackOperationFailed({
@@ -302,9 +350,14 @@ export const StackProvider = () =>
 
       // Deletion is asynchronous too — wait until the stack reports
       // DELETE_COMPLETE (or vanishes) so dependencies can be torn down after.
-      const waitUntilGone = Effect.fn(function* (stackId: string, stackName: string) {
-        yield* retryUntilStackSettled(
-          describe(stackId).pipe(
+      const waitUntilGone = Effect.fn(function* (
+        stackId: string,
+        stackName: string,
+        region: string | undefined,
+        timeout: Duration.Input | undefined,
+      ) {
+        yield* retryUntilStackSettled(timeout)(
+          describe(stackId, region).pipe(
             Effect.flatMap((s): Effect.Effect<void, StackNotSettled | StackOperationFailed> => {
               if (s === undefined) return Effect.void;
               if (s.StackStatus === "DELETE_FAILED") {
@@ -337,22 +390,31 @@ export const StackProvider = () =>
       return {
         stables: ["stackName", "stackId"],
 
-        diff: Effect.fn(function* ({ id, olds, news }) {
+        diff: Effect.fn(function* ({ id, olds, news, output }) {
           if (!isResolved(news)) return undefined;
           if ((yield* toName(id, olds ?? {})) !== (yield* toName(id, news ?? {}))) {
+            return { action: "replace" } as const;
+          }
+          // A stack cannot move regions — a region change replaces. An
+          // omitted region is the one the stack already stands in.
+          const home = regionOfStackId(output?.stackId);
+          if ((olds?.region ?? home) !== (news?.region ?? home)) {
             return { action: "replace" } as const;
           }
         }),
 
         lookup: Effect.fn(function* ({ stackId }) {
-          const stack = yield* describe(stackId);
+          const stack = yield* describe(stackId, regionOfStackId(stackId));
           if (stack === undefined) return undefined;
           const attrs = toAttrs(stack);
           return attrs;
         }),
 
         read: Effect.fn(function* ({ id, olds, output }) {
-          const stack = yield* describe(output?.stackId ?? (yield* toName(id, olds ?? {})));
+          const stack = yield* describe(
+            output?.stackId ?? (yield* toName(id, olds ?? {})),
+            regionOfStackId(output?.stackId) ?? olds?.region,
+          );
           if (stack === undefined) return undefined;
           const attrs = toAttrs(stack);
           const tags = toTagRecord(stack.Tags);
@@ -363,16 +425,20 @@ export const StackProvider = () =>
           const name = output?.stackName ?? (yield* toName(id, news));
           const internalTags = yield* createInternalTags(id);
           const desiredTags = { ...internalTags, ...news.tags };
+          const region = regionOfStackId(output?.stackId) ?? news.region;
 
           // 1. Observe — cloud state is authoritative; output is only an id
           // cache.
-          let observed = yield* describe(output?.stackId ?? name);
+          let observed = yield* describe(output?.stackId ?? name, region);
 
           // A stack left in ROLLBACK_COMPLETE/ROLLBACK_FAILED by a failed
           // create can only be deleted; clear it before recreating.
           if (observed !== undefined && isFailedCreateRemnant(observed.StackStatus)) {
-            yield* cloudformation.deleteStack({ StackName: observed.StackId! });
-            yield* waitUntilGone(observed.StackId!, name);
+            yield* cloudformation.deleteStack({
+              StackName: observed.StackId!,
+              ...inRegion(region),
+            });
+            yield* waitUntilGone(observed.StackId!, name, region, news.timeout);
             observed = undefined;
           }
 
@@ -389,9 +455,11 @@ export const StackProvider = () =>
               DisableRollback: news.disableRollback,
               OnFailure: news.onFailure,
               TimeoutInMinutes: toWireMinutes(news.timeout),
+              StackPolicyBody: news.stackPolicyBody,
               Tags: toWireTags(desiredTags),
+              ...inRegion(region),
             });
-            const settled = yield* waitForSettled(created.StackId!, name);
+            const settled = yield* waitForSettled(created.StackId!, name, region, news.timeout);
             if (settled === undefined) {
               return yield* new StackOperationFailed({
                 stackName: name,
@@ -403,8 +471,17 @@ export const StackProvider = () =>
             return toAttrs(settled);
           }
 
-          // 3. Sync — submit the desired template/params/tags. An unchanged
+          // 3. Sync — the policy first, so the update below is held to it and
+          // a policy change reaches a stack whose template did not change.
+          // Then submit the desired template/params/tags. An unchanged
           // template is a no-op (typed NoUpdateToPerform); skip the wait.
+          if (news.stackPolicyBody !== undefined) {
+            yield* cloudformation.setStackPolicy({
+              StackName: observed.StackId!,
+              StackPolicyBody: news.stackPolicyBody,
+              ...inRegion(region),
+            });
+          }
           const didUpdate = yield* cloudformation
             .updateStack({
               StackName: observed.StackId!,
@@ -416,13 +493,16 @@ export const StackProvider = () =>
               NotificationARNs: news.notificationARNs,
               DisableRollback: news.disableRollback,
               Tags: toWireTags(desiredTags),
+              ...inRegion(region),
             })
             .pipe(
               Effect.as(true),
               Effect.catchTag("NoUpdateToPerform", () => Effect.succeed(false)),
             );
 
-          const final = didUpdate ? yield* waitForSettled(observed.StackId!, name) : observed;
+          const final = didUpdate
+            ? yield* waitForSettled(observed.StackId!, name, region, news.timeout)
+            : observed;
           if (final === undefined) {
             return yield* new StackOperationFailed({
               stackName: name,
@@ -436,9 +516,10 @@ export const StackProvider = () =>
           return toAttrs(final);
         }),
 
-        delete: Effect.fn(function* ({ output }) {
-          yield* cloudformation.deleteStack({ StackName: output.stackId });
-          yield* waitUntilGone(output.stackId, output.stackName);
+        delete: Effect.fn(function* ({ olds, output }) {
+          const region = regionOfStackId(output.stackId) ?? olds.region;
+          yield* cloudformation.deleteStack({ StackName: output.stackId, ...inRegion(region) });
+          yield* waitUntilGone(output.stackId, output.stackName, region, olds.timeout);
         }),
 
         list: () =>
