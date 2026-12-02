@@ -159,6 +159,12 @@ export interface Stack extends Resource<
 export interface StackLookup {
   /** The id of the existing stack. */
   stackId: string;
+  /**
+   * The region the stack stands in, where `stackId` is a name. An ARN
+   * carries its own.
+   * @default the ambient region
+   */
+  region?: string;
 }
 
 /**
@@ -403,8 +409,8 @@ export const StackProvider = () =>
           }
         }),
 
-        lookup: Effect.fn(function* ({ stackId }) {
-          const stack = yield* describe(stackId, regionOfStackId(stackId));
+        lookup: Effect.fn(function* ({ stackId, region }) {
+          const stack = yield* describe(stackId, regionOfStackId(stackId) ?? region);
           if (stack === undefined) return undefined;
           const attrs = toAttrs(stack);
           return attrs;
