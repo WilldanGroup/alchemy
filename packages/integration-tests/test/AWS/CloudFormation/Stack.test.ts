@@ -1,5 +1,5 @@
 import * as AWS from "@alchemy.run/aws";
-import { Stack as CfnStack } from "@alchemy.run/aws/CloudFormation";
+import { Stack as CfnStack, type StackProps } from "@alchemy.run/aws/CloudFormation";
 import { expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import * as CloudFormation from "@distilled.cloud/aws/cloudformation";
@@ -16,8 +16,8 @@ const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Deb
 class StackStillExists extends Data.TaggedError("StackStillExists") {}
 
 /** Assert the stack is gone (reads as StackNotFound by name). */
-const assertDeleted = Effect.fn(function* (stackName: string) {
-  yield* CloudFormation.describeStacks({ StackName: stackName }).pipe(
+const assertDeleted = Effect.fn(function* (stackName: string, region?: AWS.RegionID) {
+  yield* CloudFormation.describeStacks({ StackName: stackName, region }).pipe(
     Effect.flatMap(() => Effect.fail(new StackStillExists())),
     Effect.retry({
       while: (e) => e._tag === "StackStillExists",
@@ -40,15 +40,24 @@ const template = JSON.stringify({
   Outputs: { ParamName: { Value: { Ref: "Param" } } },
 });
 
-const stackDef = (value: string, tags?: Record<string, string>) =>
+const stackDef = (value: string, tags?: Record<string, string>, props?: Partial<StackProps>) =>
   Effect.gen(function* () {
     const stack = yield* CfnStack("CfnTestStack", {
       templateBody: template,
       parameters: { Value: value },
       tags,
+      ...props,
     });
     return { stack };
   });
+
+// Every update is allowed but one that touches the template's one resource.
+const protectParam = JSON.stringify({
+  Statement: [
+    { Effect: "Allow", Action: "Update:*", Principal: "*", Resource: "*" },
+    { Effect: "Deny", Action: "Update:*", Principal: "*", Resource: "LogicalResourceId/Param" },
+  ],
+});
 
 test.provider(
   "create, no-op, update, delete a CloudFormation stack",
@@ -115,6 +124,77 @@ test.provider(
 
       yield* stack.destroy();
       yield* assertDeleted(created.stackName);
+    }).pipe(logLevel),
+  {
+    tags: ["provider:aws", "provider:aws:cloudformation", "live"],
+    timeout: 300_000,
+  },
+);
+
+test.provider(
+  "a stack policy that arrives with an update holds that update",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      // Created with no policy, so every update is allowed.
+      const { stack: created } = yield* stack.deploy(stackDef("v1"));
+
+      // The policy arrives in the same deploy as a change to the resource it
+      // protects: CloudFormation refuses the change and rolls back.
+      yield* stack
+        .deploy(stackDef("v2", undefined, { stackPolicyBody: protectParam }))
+        .pipe(Effect.flip);
+
+      const held = yield* CloudFormation.describeStacks({ StackName: created.stackId });
+      expect(held.Stacks?.[0]?.StackStatus).toBe("UPDATE_ROLLBACK_COMPLETE");
+      expect(held.Stacks?.[0]?.Parameters?.find((p) => p.ParameterKey === "Value")).toMatchObject({
+        ParameterValue: "v1",
+      });
+
+      // The policy stands on the stack once set.
+      const policy = yield* CloudFormation.getStackPolicy({ StackName: created.stackId });
+      expect(JSON.parse(policy.StackPolicyBody ?? "{}")).toEqual(JSON.parse(protectParam));
+
+      yield* stack.destroy();
+      yield* assertDeleted(created.stackName);
+    }).pipe(logLevel),
+  {
+    tags: ["provider:aws", "provider:aws:cloudformation", "live"],
+    timeout: 300_000,
+  },
+);
+
+test.provider(
+  "a stack stands in the region it names and is looked up there by name",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const ambient = yield* yield* AWS.Region;
+      const region: AWS.RegionID = ambient === "us-east-1" ? "us-west-2" : "us-east-1";
+
+      const { stack: created } = yield* stack.deploy(stackDef("v1", undefined, { region }));
+      expect(created.stackId).toContain(`:cloudformation:${region}:`);
+
+      const described = yield* CloudFormation.describeStacks({
+        StackName: created.stackName,
+        region,
+      });
+      expect(described.Stacks?.[0]?.StackId).toBe(created.stackId);
+
+      // A second deploy declares the same stack, a no-op, and reads it back
+      // by name and region.
+      const { found } = yield* stack.deploy(
+        Effect.gen(function* () {
+          yield* stackDef("v1", undefined, { region });
+          return { found: CfnStack.lookup({ stackId: created.stackName, region }).stackId };
+        }),
+      );
+      expect(found).toBe(created.stackId);
+
+      yield* stack.destroy();
+      yield* assertDeleted(created.stackName, region);
     }).pipe(logLevel),
   {
     tags: ["provider:aws", "provider:aws:cloudformation", "live"],
